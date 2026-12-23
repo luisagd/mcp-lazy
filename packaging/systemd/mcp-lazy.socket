@@ -1,0 +1,8 @@
+[Unit]
+Description=mcp-lazy socket
+
+[Socket]
+ListenStream=127.0.0.1:8791
+
+[Install]
+WantedBy=sockets.target

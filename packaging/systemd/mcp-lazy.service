@@ -1,0 +1,6 @@
+[Unit]
+Description=mcp-lazy shared MCP server daemon
+
+[Service]
+ExecStart=/usr/bin/mcp-lazy serve
+WorkingDirectory=%h
