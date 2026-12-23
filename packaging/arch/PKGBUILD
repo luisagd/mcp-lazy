@@ -6,10 +6,11 @@ pkgdesc='Share stdio MCP servers through one small daemon that starts them only 
 arch=('x86_64' 'aarch64')
 url='https://github.com/luisagd/mcp-lazy'
 license=('MIT')
+options=('!debug')
 depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('d924e3e0865c19770fc9dd7218cbe05d55f0397eb5fe77867072a7b7b67c334f')
 
 prepare() {
   cd "$pkgname-$pkgver"
