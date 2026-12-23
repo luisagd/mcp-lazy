@@ -46,8 +46,9 @@ Servers live in `~/.config/mcp-lazy/backends.json`, and changes apply without a 
 ## Good to know
 
 - All sessions share one process per server, so a browser server has one set of tabs.
+- A shared server is given the roots of every client that recently called it.
 - Servers cannot ask the client for sampling or elicitation.
-- A server that restricts file access sees only the directories given with `--root`.
+- `--root` adds directories a server may use, whatever its clients report.
 - The daemon listens on `127.0.0.1:8791`, requires a bearer token and refuses browser requests.
 
 ## Uninstall

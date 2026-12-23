@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use crate::config::{self, Paths};
 use crate::hub::Hub;
 use crate::rpc::{self, Error};
-use crate::session::Cancellations;
+use crate::session::{HAS_ROOTS, Sessions};
 use crate::{log, terminated};
 
 const SESSION: &str = "mcp-session-id";
@@ -42,7 +42,7 @@ struct Daemon {
     token: String,
     port: u16,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
-    cancellations: Cancellations,
+    sessions: Sessions,
     requests: AtomicUsize,
 }
 
@@ -55,7 +55,7 @@ pub async fn serve(paths: Paths) -> io::Result<()> {
         token,
         port: address.port(),
         hubs: Default::default(),
-        cancellations: Default::default(),
+        sessions: Default::default(),
         requests: AtomicUsize::new(0),
     });
     log("daemon", &format!("listening on {address}"));
@@ -154,11 +154,19 @@ impl Daemon {
                 return status(StatusCode::INTERNAL_SERVER_ERROR);
             }
         };
+        if request.method() == Method::DELETE {
+            let id = request.headers().get(SESSION);
+            if let Some(session) = id.and_then(|id| id.to_str().ok()) {
+                self.sessions.forget(session);
+                hub.forget(session);
+            }
+            return status(StatusCode::OK);
+        }
         if request.method() != Method::POST {
             let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
             response
                 .headers_mut()
-                .insert(ALLOW, "POST".parse().expect("valid header"));
+                .insert(ALLOW, "POST, DELETE".parse().expect("valid header"));
             return response;
         }
 
@@ -181,21 +189,27 @@ impl Daemon {
             Err(_) => return failure(Error::parse()),
         };
         if message.get("id").is_none() || message.get("method").is_none() {
-            self.cancellations.notify(&session, &message);
+            self.sessions.receive(&session, message);
             return status(StatusCode::ACCEPTED);
         }
 
-        if streams && message["params"]["_meta"].get("progressToken").is_some() {
+        let progress = message["params"]["_meta"].get("progressToken").is_some();
+        if streams && (progress || self.sessions.needs_roots(&session, &message)) {
             return self.stream(hub, session, message);
         }
         let initializing = message["method"] == "initialize";
+        let prefix = match message["params"]["capabilities"].get("roots") {
+            Some(_) => HAS_ROOTS,
+            None => "",
+        };
         let reply = self
-            .cancellations
+            .sessions
             .answer(&hub, &session, message, false, None)
             .await;
         let mut response = body(StatusCode::OK, &reply);
-        // Nothing is stored per session; the id only scopes cancellations.
-        if initializing && let Some(id) = config::random_hex(16).ok().and_then(|id| id.parse().ok())
+        if initializing
+            && let Ok(id) = config::random_hex(16)
+            && let Ok(id) = format!("{prefix}{id}").parse()
         {
             response.headers_mut().insert(SESSION, id);
         }
@@ -213,7 +227,7 @@ impl Daemon {
             };
             tokio::select! {
                 () = self
-                    .cancellations
+                    .sessions
                     .answer_with_progress(&hub, &session, message, false, send) => {}
                 // The client hung up: dropping the call cancels it.
                 () = events.closed() => {}

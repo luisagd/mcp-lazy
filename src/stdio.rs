@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::config::Paths;
 use crate::hub::Hub;
 use crate::rpc::{self, Error};
-use crate::session::Cancellations;
+use crate::session::{HAS_ROOTS, Sessions};
 
 pub async fn run(name: &str, paths: &Paths) -> io::Result<()> {
     let spec = paths
@@ -18,7 +18,8 @@ pub async fn run(name: &str, paths: &Paths) -> io::Result<()> {
         .remove(name)
         .ok_or_else(|| io::Error::other(format!("no server named {name}")))?;
     let hub = Hub::new(name, spec, paths);
-    let cancellations = Arc::new(Cancellations::default());
+    let sessions = Arc::new(Sessions::default());
+    let mut session = String::new();
 
     let (output, mut queue) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {
@@ -52,16 +53,20 @@ pub async fn run(name: &str, paths: &Paths) -> io::Result<()> {
             let _ = output.send(rpc::reply(Value::Null, Err(Error::parse())));
             continue;
         };
-        if message.get("id").is_none() {
-            cancellations.notify("", &message);
-        } else if message.get("method").is_some() {
-            let (hub, cancellations, output) = (hub.clone(), cancellations.clone(), output.clone());
+        if message["params"]["capabilities"].get("roots").is_some() {
+            session = format!("{HAS_ROOTS}stdio");
+        }
+        if message.get("id").is_none() || message.get("method").is_none() {
+            sessions.receive(&session, message);
+        } else {
+            let (hub, sessions, output) = (hub.clone(), sessions.clone(), output.clone());
+            let session = session.clone();
             tokio::spawn(async move {
                 let send = |message| {
                     let _ = output.send(message);
                 };
-                cancellations
-                    .answer_with_progress(&hub, "", message, true, send)
+                sessions
+                    .answer_with_progress(&hub, &session, message, true, send)
                     .await;
             });
         }

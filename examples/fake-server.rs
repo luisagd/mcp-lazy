@@ -15,7 +15,8 @@ fn main() {
         stdout.flush().unwrap();
     };
 
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let Some(id) = message.get("id").cloned() else {
             append("FAKE_NOTIFICATION_LOG", &message.to_string());
@@ -33,9 +34,28 @@ fn main() {
                 { "name": "echo", "inputSchema": { "type": "object" } },
                 { "name": "slow", "inputSchema": { "type": "object" } },
                 { "name": "crash", "inputSchema": { "type": "object" } },
+                { "name": "roots", "inputSchema": { "type": "object" } },
             ]}),
             Some("tools/call") => match params["name"].as_str() {
                 Some("crash") => std::process::exit(1),
+                // Asks for the roots it was given and returns them.
+                Some("roots") => {
+                    send(json!({ "jsonrpc": "2.0", "id": "r", "method": "roots/list" }));
+                    let answer = loop {
+                        let line = lines.next().unwrap().unwrap();
+                        let message: Value = serde_json::from_str(&line).unwrap();
+                        if message["id"] == "r" {
+                            break message;
+                        }
+                    };
+                    let uris: Vec<&str> = answer["result"]["roots"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|root| root["uri"].as_str().unwrap())
+                        .collect();
+                    json!({ "content": [{ "type": "text", "text": uris.join(" ") }] })
+                }
                 // Never answers, so the caller has to give up.
                 Some("slow") => continue,
                 _ => {

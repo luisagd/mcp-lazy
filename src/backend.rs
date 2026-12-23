@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::config;
@@ -17,6 +17,7 @@ use crate::rpc::{self, Error};
 
 pub const PROTOCOL: &str = "2025-06-18";
 const EXIT_GRACE: Duration = Duration::from_secs(3);
+const ROOTS_WAIT: Duration = Duration::from_secs(1);
 
 /// What a caller hears back about one request.
 enum Event {
@@ -29,6 +30,10 @@ struct Shared {
     pending: Mutex<HashMap<u64, mpsc::UnboundedSender<Event>>>,
     dead: AtomicBool,
     tools_changed: AtomicBool,
+    /// What `roots/list` answers.
+    roots: Mutex<Vec<Value>>,
+    roots_read: AtomicBool,
+    roots_served: Notify,
 }
 
 pub struct Backend {
@@ -36,13 +41,19 @@ pub struct Backend {
     input: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     child: tokio::sync::Mutex<Child>,
+    /// Makes concurrent root updates wait for the server to have read them.
+    updating_roots: tokio::sync::Mutex<()>,
     pid: Option<i32>,
     /// The server's `initialize` result.
     pub info: Value,
 }
 
 impl Backend {
-    pub async fn start(spec: &config::Backend, limit: Duration) -> Result<Self, Error> {
+    pub async fn start(
+        spec: &config::Backend,
+        roots: Vec<Value>,
+        limit: Duration,
+    ) -> Result<Self, Error> {
         let mut command = Command::new(&spec.command);
         command
             .args(&spec.args)
@@ -72,13 +83,12 @@ impl Backend {
             }
         });
 
-        let shared = Arc::new(Shared::default());
-        let roots: Vec<Value> = spec
-            .roots
-            .iter()
-            .map(|root| json!({ "uri": format!("file://{}", root.display()) }))
-            .collect();
-        tokio::spawn(read(stdout, shared.clone(), input.clone(), roots));
+        let has_roots = !roots.is_empty();
+        let shared = Arc::new(Shared {
+            roots: Mutex::new(roots),
+            ..Shared::default()
+        });
+        tokio::spawn(read(stdout, shared.clone(), input.clone()));
 
         let mut backend = Self {
             shared,
@@ -86,16 +96,12 @@ impl Backend {
             next_id: AtomicU64::new(1),
             pid: child.id().and_then(|pid| i32::try_from(pid).ok()),
             child: tokio::sync::Mutex::new(child),
+            updating_roots: Default::default(),
             info: Value::Null,
-        };
-        let capabilities = if spec.roots.is_empty() {
-            json!({})
-        } else {
-            json!({ "roots": {} })
         };
         let hello = json!({
             "protocolVersion": PROTOCOL,
-            "capabilities": capabilities,
+            "capabilities": { "roots": { "listChanged": true } },
             "clientInfo": { "name": "mcp-lazy", "version": env!("CARGO_PKG_VERSION") },
         });
         match timeout(limit, backend.request("initialize", hello, limit, None)).await {
@@ -104,6 +110,10 @@ impl Backend {
             Err(_) => return Err(Error::internal("timed out during initialize")),
         }
         backend.send(&rpc::notification("notifications/initialized", json!({})));
+        // Let a server that wants roots read them before its first call.
+        if has_roots {
+            let _ = timeout(ROOTS_WAIT, backend.shared.roots_served.notified()).await;
+        }
         Ok(backend)
     }
 
@@ -149,6 +159,29 @@ impl Backend {
                 }
             }
         }
+    }
+
+    /// Replaces the roots, telling a server that has read them before.
+    pub async fn set_roots(&self, roots: Vec<Value>) {
+        let _updating = self.updating_roots.lock().await;
+        {
+            let mut current = self.shared.roots.lock().unwrap();
+            if *current == roots {
+                return;
+            }
+            *current = roots;
+        }
+        if !self.shared.roots_read.load(Ordering::SeqCst) {
+            return;
+        }
+        let served = self.shared.roots_served.notified();
+        tokio::pin!(served);
+        served.as_mut().enable();
+        self.send(&rpc::notification(
+            "notifications/roots/list_changed",
+            json!({}),
+        ));
+        let _ = timeout(ROOTS_WAIT, served).await;
     }
 
     pub fn is_dead(&self) -> bool {
@@ -205,7 +238,6 @@ async fn read(
     stdout: tokio::process::ChildStdout,
     shared: Arc<Shared>,
     input: mpsc::UnboundedSender<String>,
-    roots: Vec<Value>,
 ) {
     let mut lines = BufReader::new(stdout).split(b'\n');
     while let Ok(Some(line)) = lines.next_segment().await {
@@ -218,10 +250,18 @@ async fn read(
             (Some(method), Some(id)) => {
                 let reply = match method {
                     "ping" => rpc::reply(id.clone(), Ok(json!({}))),
-                    "roots/list" => rpc::reply(id.clone(), Ok(json!({ "roots": roots }))),
+                    "roots/list" => {
+                        let roots = shared.roots.lock().unwrap().clone();
+                        rpc::reply(id.clone(), Ok(json!({ "roots": roots })))
+                    }
                     _ => rpc::reply(id.clone(), Err(Error::method_not_found(method))),
                 };
                 let _ = input.send(format!("{reply}\n"));
+                if method == "roots/list" {
+                    shared.roots_read.store(true, Ordering::SeqCst);
+                    shared.roots_served.notify_waiters();
+                    shared.roots_served.notify_one();
+                }
             }
             (Some("notifications/tools/list_changed"), None) => {
                 shared.tools_changed.store(true, Ordering::SeqCst);

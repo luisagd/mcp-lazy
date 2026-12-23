@@ -148,7 +148,7 @@ fn discovery_is_served_from_the_cache() {
     assert_eq!(hello["result"]["instructions"], "fake instructions");
     assert_eq!(hello["result"]["serverInfo"]["name"], "fake");
     let tools = daemon.call("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
     assert_eq!(home.spawns().len(), 1);
 }
 
@@ -213,6 +213,56 @@ fn cancelling_reaches_the_server() {
         home.read("notifications")
             .contains("notifications/cancelled")
     );
+}
+
+#[test]
+fn each_clients_roots_reach_the_shared_server() {
+    let home = Home::new("roots", 15.0);
+    let daemon = Daemon::start(&home);
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "roots" } })
+    .to_string();
+    let mut seen = String::new();
+
+    for directory in ["file:///one", "file:///two"] {
+        let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": { "roots": {} } } });
+        let mut response = String::new();
+        daemon
+            .send("/fake", &daemon.auth(), &hello.to_string())
+            .read_to_string(&mut response)
+            .unwrap();
+        let session = response
+            .lines()
+            .find_map(|line| line.strip_prefix("mcp-session-id: "))
+            .unwrap()
+            .to_owned();
+        let headers = format!(
+            "{}Mcp-Session-Id: {session}\r\nAccept: text/event-stream\r\n",
+            daemon.auth()
+        );
+
+        // The first call is held open while the daemon asks for the roots.
+        let mut pending = BufReader::new(daemon.send("/fake", &headers, &call));
+        let mut line = String::new();
+        let question: Value = loop {
+            line.clear();
+            assert!(pending.read_line(&mut line).unwrap() > 0, "no question");
+            if let Some(data) = line.strip_prefix("data: ") {
+                break serde_json::from_str(data).unwrap();
+            }
+        };
+        assert_eq!(question["method"], "roots/list");
+        let answer = json!({ "jsonrpc": "2.0", "id": question["id"],
+            "result": { "roots": [{ "uri": directory }] } });
+        assert_eq!(daemon.post("/fake", &headers, &answer.to_string()).0, 202);
+        seen.clear();
+        pending.read_to_string(&mut seen).unwrap();
+        assert!(seen.contains(directory), "{seen}");
+    }
+
+    assert!(seen.contains("file:///one file:///two"), "{seen}");
+    assert_eq!(home.spawns().len(), 1);
 }
 
 #[test]

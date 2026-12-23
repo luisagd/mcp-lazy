@@ -1,5 +1,6 @@
 //! One lazily started backend and the cached answers to its discovery requests.
 
+use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -40,6 +41,8 @@ pub struct Hub {
     manifest: RwLock<Option<Arc<Manifest>>>,
     in_flight: AtomicUsize,
     last_used: Mutex<Instant>,
+    /// The roots of each client session that recently called.
+    clients: Mutex<HashMap<String, (Vec<Value>, Instant)>>,
     /// Bumped whenever the tool list changes.
     pub changed: watch::Sender<u64>,
 }
@@ -71,6 +74,7 @@ impl Hub {
             manifest: RwLock::new(cached),
             in_flight: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
+            clients: Default::default(),
             changed: watch::Sender::new(0),
         })
     }
@@ -92,9 +96,18 @@ impl Hub {
         self: &Arc<Self>,
         method: &str,
         params: Value,
+        client: Option<(&str, Vec<Value>)>,
         progress: Option<&mpsc::UnboundedSender<Value>>,
     ) -> Result<Value, Error> {
+        if let Some((session, roots)) = client {
+            let entry = (roots, Instant::now());
+            self.clients
+                .lock()
+                .unwrap()
+                .insert(session.to_owned(), entry);
+        }
         let lease = self.lease().await?;
+        lease.backend.set_roots(self.roots()).await;
         if lease.backend.take_tools_changed() {
             self.learn(&lease.backend).await?;
         }
@@ -109,6 +122,28 @@ impl Hub {
             .backend
             .request(method, params, CALL_LIMIT, progress)
             .await
+    }
+
+    pub fn forget(&self, session: &str) {
+        self.clients.lock().unwrap().remove(session);
+    }
+
+    /// The configured roots and those of every recent client.
+    fn roots(&self) -> Vec<Value> {
+        let mut clients = self.clients.lock().unwrap();
+        let idle = self.spec.idle();
+        clients.retain(|_, (_, seen)| seen.elapsed() < idle);
+        let configured = self
+            .spec
+            .roots
+            .iter()
+            .map(|root| json!({ "uri": format!("file://{}", root.display()) }));
+        let mut roots: Vec<Value> = configured
+            .chain(clients.values().flat_map(|(roots, _)| roots.clone()))
+            .collect();
+        roots.sort_by_cached_key(Value::to_string);
+        roots.dedup();
+        roots
     }
 
     pub fn is_busy(&self) -> bool {
@@ -138,7 +173,7 @@ impl Hub {
                     dead.stop().await;
                 }
                 log(&self.name, "starting");
-                let backend = Backend::start(&self.spec, START_LIMIT)
+                let backend = Backend::start(&self.spec, self.roots(), START_LIMIT)
                     .await
                     .map_err(|error| {
                         Error::internal(format!("{} failed to start: {error}", self.name))
